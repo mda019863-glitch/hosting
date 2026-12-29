@@ -76,6 +76,13 @@ SAFE_ENV = {
 }
 SAFE_ENV["PYTHONUNBUFFERED"] = "1"
 
+# বট থেকেই নিজের কোড আপডেট করার জন্য
+SELF_PATH = Path(__file__).resolve()
+SELF_BACKUP = SELF_PATH.with_name(SELF_PATH.name + ".bak")
+SELF_NEW = SELF_PATH.with_name(SELF_PATH.stem + "_new.py")
+RESTART_FLAG = BASE_DIR / "restarted.flag"
+restart_requested = False
+
 # চলমান প্রসেস: কী = "uid:bid"
 processes: dict = {}
 
@@ -593,6 +600,75 @@ def apply_update(uid: int, bid: str, incoming: Path) -> str:
     return f"+{added} / -{removed} লাইন"
 
 
+# ================= বটের নিজের কোড আপডেট =================
+def check_self_code(path: Path) -> Optional[str]:
+    """নতুন কোড লোড হয় কি না আলাদা প্রসেসে দেখে। ঠিক থাকলে None, না হলে ভুলের লেখা।"""
+    test = (
+        "import runpy, sys\n"
+        "ns = runpy.run_path(sys.argv[1], run_name='check')\n"
+        "missing = [n for n in ('main', 'apply_self_update') if n not in ns]\n"
+        "sys.exit('কোডে নেই: ' + ', '.join(missing) if missing else 0)\n"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", test, str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return "কোড লোড হতে ৩০ সেকেন্ডের বেশি লাগছে।"
+    return None if result.returncode == 0 else result.stderr[-1500:]
+
+
+def apply_self_update(incoming: Path) -> None:
+    """বর্তমান কোড ব্যাকআপ রেখে নতুন কোড বসায়।"""
+    shutil.copy(SELF_PATH, SELF_BACKUP)
+    os.replace(incoming, SELF_PATH)
+
+
+def request_restart(app: Application) -> None:
+    """বট ঠিকভাবে বন্ধ হয়ে main() থেকে আবার চালু হবে।"""
+    global restart_requested
+    restart_requested = True
+    RESTART_FLAG.write_text("1", encoding="utf-8")
+    app.stop_running()
+
+
+def self_update_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [btn("📥 বর্তমান কোড ডাউনলোড", "adm_self_get", "primary")],
+        [btn("📤 নতুন কোড আপলোড", "adm_self_put", "success")],
+        [btn("↩️ আগের ভার্সনে ফেরত", "adm_self_undo", "danger")],
+        [btn("⬅️ অ্যাডমিন প্যানেল", "adm_panel")],
+    ])
+
+
+async def receive_self_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = message_of(update)
+    doc = msg.document
+    if not (doc.file_name or "").lower().endswith(".py"):
+        await msg.reply_text("❌ শুধু .py ফাইল পাঠাও।", reply_markup=self_update_markup())
+        return
+    try:
+        tg_file = await doc.get_file()
+        await tg_file.download_to_drive(SELF_NEW)
+        await msg.reply_text("⏳ নতুন কোড যাচাই করা হচ্ছে...")
+        error = await asyncio.to_thread(check_self_code, SELF_NEW)
+        if error:
+            SELF_NEW.unlink(missing_ok=True)
+            await msg.reply_text(
+                f"❌ কোডে সমস্যা আছে, তাই আপডেট হয়নি। আগের কোডই চলছে।\n\n{error}",
+                reply_markup=self_update_markup(),
+            )
+            return
+        apply_self_update(SELF_NEW)
+    except Exception as e:
+        await msg.reply_text(f"❌ আপডেট করা যায়নি: {e}", reply_markup=self_update_markup())
+        return
+    context.user_data["state"] = None
+    await msg.reply_text("✅ কোড আপডেট হয়েছে। বট রিস্টার্ট হচ্ছে...")
+    request_restart(context.application)
+
+
 # ================= নিচের মেনু =================
 def kb(text: str, style: Optional[str] = None) -> KeyboardButton:
     if style:
@@ -906,6 +982,7 @@ def admin_panel_markup() -> InlineKeyboardMarkup:
         [btn("⚙️ সেটিংস (ডিপোজিট/উইথড্র/চ্যানেল)", "adm_set", "primary")],
         [btn("📦 হোস্টিং প্যাকেজ ম্যানেজ", "adm_packages", "success")],
         [btn("⏹ সব হোস্ট বন্ধ", "adm_stopall", "danger")],
+        [btn("🧩 বটের কোড আপডেট", "adm_self", "primary")],
         [btn("⬅️ মেনুতে ফিরে যাও", "back")],
     ])
 
@@ -1715,6 +1792,27 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if uid != get_admin_id():
             await send("⛔ এই অংশ শুধু অ্যাডমিনের জন্য।", back_markup())
 
+        elif data == "adm_self":
+            context.user_data["state"] = None
+            await send("🧩 বটের কোড আপডেট:", self_update_markup())
+
+        elif data == "adm_self_get":
+            with open(SELF_PATH, "rb") as f:
+                await context.bot.send_document(uid, f, filename=SELF_PATH.name, caption="⚠️ এই ফাইল কাউকে দিও না।")
+
+        elif data == "adm_self_put":
+            context.user_data["state"] = "self_update"
+            await send("📤 পুরো নতুন কোডটি .py ফাইল হিসেবে পাঠাও।", self_update_markup())
+
+        elif data == "adm_self_undo":
+            context.user_data["state"] = None
+            if not SELF_BACKUP.exists():
+                await send("❌ আগের কোনো ভার্সন নেই।", self_update_markup())
+            else:
+                shutil.copy(SELF_BACKUP, SELF_PATH)
+                await send("↩️ আগের ভার্সন বসানো হয়েছে। বট রিস্টার্ট হচ্ছে...")
+                request_restart(context.application)
+
         elif data == "adm_members":
             db = load_db()
             lines = [
@@ -1921,6 +2019,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = uid_of(update)
     state = context.user_data.get("state")
+
+    if state == "self_update" and uid == get_admin_id():
+        await receive_self_update(update, context)
+        return
 
     ch = pending_channel(uid, load_db())
     if ch:
@@ -2320,6 +2422,9 @@ async def post_init(app: Application):
                 start_proc(uid, bid)
     app.create_task(expiry_watcher(app))
     app.create_task(live_refresher(app))
+    if RESTART_FLAG.exists():
+        RESTART_FLAG.unlink()
+        await notify(app, get_admin_id(), "✅ বট রিস্টার্ট হয়ে চালু হয়েছে।")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -2351,6 +2456,17 @@ def main():
     print("বট চালু হয়েছে...")
     app.add_error_handler(error_handler)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+    if restart_requested:
+        # হোস্ট করা বটগুলো থামাও; নতুন কোড চালু হলে সেগুলো আবার নিজে থেকে চালু হবে
+        for proc in processes.values():
+            proc.terminate()
+        for proc in processes.values():
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        os.execv(sys.executable, [sys.executable, str(SELF_PATH), *sys.argv[1:]])
 
 
 if __name__ == "__main__":
