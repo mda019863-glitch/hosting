@@ -1,4 +1,8 @@
 import ast
+import base64
+import urllib.request
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
 import importlib.util
 import os
@@ -31,13 +35,14 @@ from telegram.ext import (
     CommandHandler,
     CallbackQueryHandler,
     MessageHandler,
+    TypeHandler,
     ContextTypes,
     filters,
 )
 
 # ================= কনফিগারেশন =================
 # টোকেন ও অ্যাডমিন আইডি কোডে লেখা হবে না, এনভায়রনমেন্ট ভেরিয়েবল থেকে আসবে।
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9091365782:AAHkMpAX1x1P6F-YRhI-kzAO2G2HR1RYRVY")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 if not BOT_TOKEN:
     raise SystemExit('❌ BOT_TOKEN সেট করা নেই। আগে: export BOT_TOKEN="তোমার_টোকেন"')
 
@@ -83,6 +88,12 @@ SELF_NEW = SELF_PATH.with_name(SELF_PATH.stem + "_new.py")
 RESTART_FLAG = BASE_DIR / "restarted.flag"
 restart_requested = False
 
+# GitHub-এ আপডেট পাঠানোর সেটিংস (হোস্টিংয়ের Environment Variables থেকে আসে)
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "mda019863-glitch/hosting")
+GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
+GITHUB_FILE = os.environ.get("GITHUB_FILE", "hosting_bot.py")
+
 # চলমান প্রসেস: কী = "uid:bid"
 processes: dict = {}
 
@@ -123,6 +134,7 @@ def get_config(db: dict) -> dict:
     """অ্যাডমিন সেটিংস (ডিপোজিট/উইথড্র সীমা, উইথড্র চালু-বন্ধ, জয়েন চ্যানেল, ফ্রি প্যানেল)।"""
     cfg = db.setdefault("config", {})
     cfg.setdefault("deposit_min", 50)
+    cfg.setdefault("icons", {})  # বাটনের লেখা -> প্রিমিয়াম ইমোজি আইডি
     cfg.setdefault("deposit_enabled", True)
     cfg.setdefault("pay_numbers", {})  # মেথড -> নাম্বার
     cfg.setdefault("withdraw_enabled", True)
@@ -625,6 +637,36 @@ def apply_self_update(incoming: Path) -> None:
     os.replace(incoming, SELF_PATH)
 
 
+def push_to_github(content: bytes) -> str:
+    """নতুন কোড GitHub রিপোতে কমিট করে, ফলাফলের বার্তা ফেরত দেয়।"""
+    if not GITHUB_TOKEN:
+        return "⚠️ GITHUB_TOKEN সেট করা নেই, তাই GitHub-এ পাঠানো হয়নি।"
+    if BOT_TOKEN.encode() in content:
+        return "⚠️ কোডের ভেতরে বট টোকেন লেখা আছে, তাই GitHub-এ পাঠানো হয়নি।"
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{GITHUB_FILE}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "hosting-bot",
+    }
+    try:
+        req = urllib.request.Request(f"{url}?ref={GITHUB_BRANCH}", headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as res:
+            sha = json.load(res)["sha"]
+        body = json.dumps({
+            "message": f"Update {GITHUB_FILE} from bot",
+            "content": base64.b64encode(content).decode(),
+            "sha": sha,
+            "branch": GITHUB_BRANCH,
+        }).encode()
+        req = urllib.request.Request(url, data=body, headers=headers, method="PUT")
+        with urllib.request.urlopen(req, timeout=30):
+            pass
+    except Exception as e:
+        return f"❌ GitHub-এ পাঠানো যায়নি: {e}"
+    return "✅ GitHub-এও আপডেট হয়েছে।"
+
+
 def request_restart(app: Application) -> None:
     """বট ঠিকভাবে বন্ধ হয়ে main() থেকে আবার চালু হবে।"""
     global restart_requested
@@ -665,15 +707,42 @@ async def receive_self_update(update: Update, context: ContextTypes.DEFAULT_TYPE
         await msg.reply_text(f"❌ আপডেট করা যায়নি: {e}", reply_markup=self_update_markup())
         return
     context.user_data["state"] = None
-    await msg.reply_text("✅ কোড আপডেট হয়েছে। বট রিস্টার্ট হচ্ছে...")
+    github = await asyncio.to_thread(push_to_github, SELF_PATH.read_bytes())
+    await msg.reply_text(f"✅ কোড আপডেট হয়েছে।\n{github}\nবট রিস্টার্ট হচ্ছে...")
     request_restart(context.application)
 
 
 # ================= নিচের মেনু =================
+# প্রিমিয়াম ইমোজি বসানো যায় এমন বাটন (শুরুর সাধারণ ইমোজি সহ)
+ICON_BUTTONS = [
+    "🐍 Python কোড আপলোড", "🚀 অটো হোস্টিং", "📦 হোস্টিং প্ল্যান", "➕ ডিপোজিট", "🏧 টাকা তোলা",
+    "👥 রেফারেল", "📜 হিস্টোরি", "🆘 সাপোর্ট", "🛠 অ্যাডমিন প্যানেল", "❌ বাতিল",
+    "🌸 বিকাশ", "🟠 নগদ", "🔵 উপায়", "✅ সাবমিট করুন", "📤 সাবমিট করুন", "⬅️ মেনুতে ফিরে যাও",
+    "👥 সদস্য তালিকা", "🤖 বট ম্যানেজ", "🎁 ফ্রি প্যানেল", "⏳ পেন্ডিং", "💳 পেমেন্ট",
+    "➕ ব্যালেন্স যোগ", "🆔 আইডি বদলাও", "⚙️ সেটিংস", "📦 প্যাকেজ", "⏹ সব হোস্ট বন্ধ",
+    "🧩 বটের কোড আপডেট",
+]
+
+
+def plain(text: str) -> str:
+    """শুরুর সাধারণ ইমোজি বাদ দিয়ে বাটনের লেখা।"""
+    return text.split(" ", 1)[1] if " " in text else text
+
+
+def with_icon(text: str, style: Optional[str]) -> tuple:
+    """প্রিমিয়াম ইমোজি সেট থাকলে সাধারণ ইমোজির জায়গায় সেটা বসায়।"""
+    extra = {"style": style} if style else {}
+    if text in ICON_BUTTONS:
+        icon = get_config(load_db())["icons"].get(text)
+        if icon:
+            extra["icon_custom_emoji_id"] = icon
+            text = plain(text)
+    return text, extra
+
+
 def kb(text: str, style: Optional[str] = None) -> KeyboardButton:
-    if style:
-        return KeyboardButton(text, api_kwargs={"style": style})
-    return KeyboardButton(text)
+    text, extra = with_icon(text, style)
+    return KeyboardButton(text, api_kwargs=extra or None)
 
 
 def main_keyboard(uid: int) -> ReplyKeyboardMarkup:
@@ -687,7 +756,36 @@ def main_keyboard(uid: int) -> ReplyKeyboardMarkup:
     # অ্যাডমিন বাটন শুধু অ্যাডমিন আইডির জন্য
     if uid == get_admin_id():
         rows.append([kb("🛠 অ্যাডমিন প্যানেল", "success")])
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+    # resize_keyboard=False: বড় বাটন। is_persistent=False: মেসেজ বক্সে কিবোর্ড খোলা/বন্ধের আইকন থাকে।
+    return ReplyKeyboardMarkup(rows, resize_keyboard=False, is_persistent=False)
+
+
+CANCEL_TEXT = "❌ বাতিল"
+# চ্যাটে এখন কোন কিবোর্ড আছে: chat_id -> "menu" / "cancel"
+kb_mode: dict = {}
+
+
+def cancel_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([[kb(CANCEL_TEXT, "danger")]], resize_keyboard=True, is_persistent=False)
+
+
+async def sync_keyboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """প্রতি আপডেটের শেষে: কোনো কাজের ভেতরে থাকলে বাতিল বাটন, না থাকলে মূল মেনু।"""
+    chat, user = update.effective_chat, update.effective_user
+    if not chat or not user or chat.type != "private":
+        return
+    busy = context.user_data.get("state") or context.user_data.get("dep")
+    mode = "cancel" if busy else "menu"
+    if kb_mode.get(chat.id, "menu") == mode:
+        return
+    old = menu_msg.pop(chat.id, None)
+    if mode == "cancel":
+        sent = await context.bot.send_message(chat.id, "কাজ বাদ দিতে নিচের ❌ বাতিল চাপো 👇", reply_markup=cancel_keyboard())
+    else:
+        sent = await context.bot.send_message(chat.id, "নিচের মেনু থেকে একটি অপশন বেছে নাও 👇", reply_markup=main_keyboard(user.id))
+    menu_msg[chat.id] = sent.message_id
+    kb_mode[chat.id] = mode
+    await safe_delete(context, chat.id, old)
 
 
 MENU_ACTIONS = {
@@ -705,9 +803,8 @@ MENU_ACTIONS = {
 
 # ================= ইনলাইন বাটন (রঙিন) =================
 def btn(text: str, callback: str, style: Optional[str] = None) -> InlineKeyboardButton:
-    if style:
-        return InlineKeyboardButton(text, callback_data=callback, api_kwargs={"style": style})
-    return InlineKeyboardButton(text, callback_data=callback)
+    text, extra = with_icon(text, style)
+    return InlineKeyboardButton(text, callback_data=callback, api_kwargs=extra or None)
 
 
 def back_markup() -> InlineKeyboardMarkup:
@@ -816,7 +913,7 @@ def pay_admin_text() -> str:
     cfg = get_config(load_db())
     status = "🟢 চালু" if cfg["deposit_enabled"] else "🔴 বন্ধ"
     lines = [f"{PAY_ICONS[m]} {name}: {cfg['pay_numbers'].get(m) or 'সেট নেই'}" for m, name in PAY_METHODS.items()]
-    return f"💳 পেমেন্ট সেটিংস\n\nডিপোজিট: {status}\n\n" + "\n".join(lines)
+    return f"💳 পেমেন্ট সেটিংস\n\nডিপোজিট: {status}\nসর্বনিম্ন: {cfg['deposit_min']} টাকা\n\n" + "\n".join(lines)
 
 
 def pay_admin_markup() -> InlineKeyboardMarkup:
@@ -828,6 +925,7 @@ def pay_admin_markup() -> InlineKeyboardMarkup:
         if cfg["pay_numbers"].get(m):
             row.append(btn("🗑 ডিলিট", f"adm_pay_del_{m}", "danger"))
         rows.append(row)
+    rows.append([btn("✏️ সর্বনিম্ন ডিপোজিট লেখো", "adm_num_deposit_min", "success")])
     rows.append([btn("⬅️ অ্যাডমিন প্যানেল", "adm_panel")])
     return InlineKeyboardMarkup(rows)
 
@@ -885,6 +983,33 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message_of(update).reply_text(join_text(ch), reply_markup=join_markup(ch))
         return
     await receive_screenshot(update, context, update.message.photo[-1].file_id, "photo")
+
+
+async def show_payment(context: ContextTypes.DEFAULT_TYPE, chat_id: int, amount: int, number: str):
+    """পরিমাণ ঠিক হওয়ার পর নাম্বার ও সাবমিট বাটন দেখায়।"""
+    dep = context.user_data["dep"]
+    dep.update(amount=amount, number=number)
+    context.user_data["state"] = None
+    name = PAY_METHODS[dep["method"]]
+    await safe_delete(context, chat_id, context.user_data.pop("dep_msg", None))
+    method = dep["method"]
+    icon = get_config(load_db())["icons"].get(f"{PAY_ICONS[method]} {name}")
+    mark = f'<tg-emoji emoji-id="{icon}">{PAY_ICONS[method]}</tg-emoji>' if icon else "💎"
+    sent = await context.bot.send_message(
+        chat_id,
+        f"{mark} <b>{name} পেমেন্ট</b> {mark}\n{LINE}\n"
+        f"💰 পরিমাণ: <b>{amount} টাকা</b>\n"
+        f"📱 নাম্বার: <code>{number}</code>\n{LINE}\n"
+        f"এই নাম্বারে <b>{amount} টাকা Send Money</b> করে নিচে সাবমিট করুন।\n\n"
+        "👇 নাম্বারে চাপ দিলেই কপি হয়ে যাবে",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"📋 {number}", copy_text=CopyTextButton(number), api_kwargs={"style": "primary"})],
+            [btn("✅ সাবমিট করুন", "dp_paid", "success")],
+            [btn("❌ বাতিল", "back", "danger")],
+        ]),
+    )
+    screen[chat_id] = sent.message_id
 
 
 async def deposit_callback(data: str, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -972,17 +1097,12 @@ def deposit_text(name: str, target_uid: int, amount: int, result: str = "") -> s
 
 def admin_panel_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [btn("👥 সদস্য তালিকা", "adm_members", "primary")],
-        [btn("🤖 বট ম্যানেজ (সব ইউজার)", "adm_bots", "primary")],
-        [btn("🎁 ফ্রি প্যানেল সেটিংস", "adm_trial", "primary")],
-        [btn("⏳ পেন্ডিং ডিপোজিট", "adm_pending", "success")],
-        [btn("💳 পেমেন্ট সেটিংস (ডিপোজিট)", "adm_pay", "success")],
-        [btn("➕ ব্যালেন্স যোগ", "adm_addhelp", "success")],
-        [btn("🆔 অ্যাডমিন আইডি বদলাও", "adm_setid", "primary")],
-        [btn("⚙️ সেটিংস (ডিপোজিট/উইথড্র/চ্যানেল)", "adm_set", "primary")],
-        [btn("📦 হোস্টিং প্যাকেজ ম্যানেজ", "adm_packages", "success")],
-        [btn("⏹ সব হোস্ট বন্ধ", "adm_stopall", "danger")],
-        [btn("🧩 বটের কোড আপডেট", "adm_self", "primary")],
+        [btn("👥 সদস্য তালিকা", "adm_members", "primary"), btn("🤖 বট ম্যানেজ", "adm_bots", "primary")],
+        [btn("🎁 ফ্রি প্যানেল", "adm_trial", "primary"), btn("⏳ পেন্ডিং", "adm_pending", "success")],
+        [btn("💳 পেমেন্ট", "adm_pay", "success"), btn("➕ ব্যালেন্স যোগ", "adm_addhelp", "success")],
+        [btn("🆔 আইডি বদলাও", "adm_setid", "primary"), btn("⚙️ সেটিংস", "adm_set", "primary")],
+        [btn("📦 প্যাকেজ", "adm_packages", "success"), btn("⏹ সব হোস্ট বন্ধ", "adm_stopall", "danger")],
+        [btn("🧩 বটের কোড আপডেট", "adm_self", "primary"), btn("🎨 ইমোজি আইডি", "adm_icons", "primary")],
         [btn("⬅️ মেনুতে ফিরে যাও", "back")],
     ])
 
@@ -1005,8 +1125,7 @@ def trial_markup() -> InlineKeyboardMarkup:
     toggle = "🔴 ফ্রি প্যানেল বন্ধ করো" if cfg["trial_enabled"] else "🟢 ফ্রি প্যানেল চালু করো"
     return InlineKeyboardMarkup([
         [btn(toggle, "adm_trial_toggle", "primary")],
-        [btn("➖ মেয়াদ ৬ ঘন্টা কমাও", "adm_trial_h_minus", "danger"), btn("➕ মেয়াদ ৬ ঘন্টা বাড়াও", "adm_trial_h_plus", "success")],
-        [btn("➖ বট কমাও", "adm_trial_b_minus", "danger"), btn("➕ বট বাড়াও", "adm_trial_b_plus", "success")],
+        [btn("✏️ মেয়াদ (ঘন্টা)", "adm_num_trial_hours", "success"), btn("✏️ বট সংখ্যা", "adm_num_trial_bots", "success")],
         [btn("⬅️ অ্যাডমিন প্যানেলে ফিরে যাও", "adm_panel")],
     ])
 
@@ -1153,6 +1272,57 @@ def support_screen() -> tuple:
     return text, InlineKeyboardMarkup(rows)
 
 
+# লিখে সেট করার সংখ্যা: কী -> (নাম, সর্বনিম্ন, সর্বোচ্চ)
+NUMBER_SETTINGS = {
+    "deposit_min": ("সর্বনিম্ন ডিপোজিট (টাকা)", 1, 1000000),
+    "withdraw_min": ("সর্বনিম্ন উইথড্র (টাকা)", 1, 1000000),
+    "ref_bonus": ("রেফার বোনাস (টাকা)", 0, 1000000),
+    "ref_percent": ("রেফার কমিশন (%)", 0, 100),
+    "trial_hours": ("ফ্রি প্যানেলের মেয়াদ (ঘন্টা)", 1, 8760),
+    "trial_bots": ("ফ্রি প্যানেলের বট সংখ্যা", 1, 100),
+}
+
+
+def icons_markup() -> InlineKeyboardMarkup:
+    icons = get_config(load_db())["icons"]
+    # এখানে আইকন ছাড়া সাধারণ বাটন, যাতে কোনো ভুল আইডিতেও এই তালিকা খোলে
+    items = [
+        InlineKeyboardButton(("✅ " if name in icons else "") + name, callback_data=f"adm_icon_{i}")
+        for i, name in enumerate(ICON_BUTTONS)
+    ]
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+    rows.append([InlineKeyboardButton("⬅️ অ্যাডমিন প্যানেল", callback_data="adm_panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def save_icon(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str):
+    """অ্যাডমিনের দেওয়া ইমোজি আইডি পরীক্ষা করে সেভ করে।"""
+    name = context.user_data["icon_name"]
+    emoji = next((e.custom_emoji_id for e in update.message.entities if e.type == "custom_emoji"), text)
+    db = load_db()
+    icons = get_config(db)["icons"]
+    if emoji == "0":
+        icons.pop(name, None)
+    else:
+        if not emoji.isdecimal():
+            await say(update, "❌ ইমোজি আইডি (শুধু সংখ্যা) অথবা প্রিমিয়াম ইমোজিটি পাঠাও।")
+            return
+        try:
+            # আসলেই পাঠানো যায় কি না আগে দেখা, নইলে পুরো মেনু আটকে যেতে পারে
+            await context.bot.send_message(
+                chat_id_of(update), f"প্রিভিউ: {name}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    plain(name), callback_data="bots", api_kwargs={"icon_custom_emoji_id": emoji})]]),
+            )
+        except Exception as e:
+            await say(update, f"❌ এই আইডি বসানো যায়নি: {e}\n\nবটের মালিকের Telegram Premium লাগবে। আইডিটাও মিলিয়ে দেখো।")
+            return
+        icons[name] = emoji
+    save_db(db)
+    context.user_data["state"] = None
+    await say(update, f"✅ '{name}' সেভ হয়েছে। নতুন মেনু দেখতে /start দাও।", reply_markup=icons_markup())
+
+
 def settings_text() -> str:
     cfg = get_config(load_db())
     wd = "🟢 চালু" if cfg["withdraw_enabled"] else "🔴 বন্ধ"
@@ -1173,13 +1343,12 @@ def settings_markup() -> InlineKeyboardMarkup:
     cfg = get_config(load_db())
     wd_label = "🔴 উইথড্র বন্ধ করো" if cfg["withdraw_enabled"] else "🟢 উইথড্র চালু করো"
     return InlineKeyboardMarkup([
-        [btn("➖ ডিপোজিট কমাও", "adm_dep_minus", "danger"), btn("➕ ডিপোজিট বাড়াও", "adm_dep_plus", "success")],
+        [btn("✏️ সর্বনিম্ন ডিপোজিট", "adm_num_deposit_min", "success")],
         [btn(wd_label, "adm_wd_toggle", "primary")],
-        [btn("➖ উইথড্র কমাও", "adm_wd_minus", "danger"), btn("➕ উইথড্র বাড়াও", "adm_wd_plus", "success")],
+        [btn("✏️ সর্বনিম্ন উইথড্র", "adm_num_withdraw_min", "success")],
         [btn("📢 চ্যানেল সেট করো", "adm_chan_set", "primary")],
         [btn("🚫 চ্যানেল বন্ধ করো", "adm_chan_off", "danger")],
-        [btn("➖ রেফারেল বোনাস কমাও", "adm_refb_minus", "danger"), btn("➕ রেফারেল বোনাস বাড়াও", "adm_refb_plus", "success")],
-        [btn("➖ রেফারেল কমিশন কমাও", "adm_refp_minus", "danger"), btn("➕ রেফারেল কমিশন বাড়াও", "adm_refp_plus", "success")],
+        [btn("✏️ রেফার বোনাস", "adm_num_ref_bonus", "success"), btn("✏️ রেফার কমিশন %", "adm_num_ref_percent", "success")],
         [btn("🆘 সাপোর্ট আইডি সেট করো", "adm_sup_set", "primary")],
         [btn("⬅️ অ্যাডমিন প্যানেলে ফিরে যাও", "adm_panel")],
     ])
@@ -1417,6 +1586,7 @@ async def loading_then_start(update: Update, context: ContextTypes.DEFAULT_TYPE,
 # ================= কমান্ড =================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
+    kb_mode[chat_id_of(update)] = "menu"
     uid = uid_of(update)
     db = load_db()
     if str(uid) not in db["users"]:
@@ -1723,6 +1893,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         clear_live(uid, query.message.message_id)
         screen.pop(chat_id, None)
         old = menu_msg.pop(chat_id, None)
+        kb_mode[chat_id] = "menu"
         # নতুন মেসেজ পাঠালে তবেই নিচের মেনু বাটন আবার নামে
         sent = await context.bot.send_message(
             chat_id, "নিচের মেনু থেকে একটি অপশন বেছে নাও 👇", reply_markup=main_keyboard(uid)
@@ -1810,7 +1981,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await send("❌ আগের কোনো ভার্সন নেই।", self_update_markup())
             else:
                 shutil.copy(SELF_BACKUP, SELF_PATH)
-                await send("↩️ আগের ভার্সন বসানো হয়েছে। বট রিস্টার্ট হচ্ছে...")
+                github = await asyncio.to_thread(push_to_github, SELF_PATH.read_bytes())
+                await send(f"↩️ আগের ভার্সন বসানো হয়েছে।\n{github}\nবট রিস্টার্ট হচ্ছে...")
                 request_restart(context.application)
 
         elif data == "adm_members":
@@ -1831,30 +2003,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             db = load_db()
             cfg = get_config(db)
             cfg["trial_enabled"] = not cfg["trial_enabled"]
-            save_db(db)
-            await send(trial_text(), trial_markup())
-
-        elif data in ("adm_trial_h_minus", "adm_trial_h_plus"):
-            db = load_db()
-            cfg = get_config(db)
-            old_hours = cfg["trial_hours"]
-            cfg["trial_hours"] = max(1, old_hours + (6 if data.endswith("plus") else -6))
-            actual = cfg["trial_hours"] - old_hours
-            if actual:
-                # এখন চালু থাকা ফ্রি প্যানেলের মেয়াদও একই পরিমাণ বাড়বে/কমবে
-                now = datetime.now()
-                for u in db["users"].values():
-                    if u.get("plan") == "trial" and u.get("expiry"):
-                        exp = datetime.fromisoformat(u["expiry"])
-                        if exp > now:
-                            u["expiry"] = (exp + timedelta(hours=actual)).isoformat()
-            save_db(db)
-            await send(trial_text(), trial_markup())
-
-        elif data in ("adm_trial_b_minus", "adm_trial_b_plus"):
-            db = load_db()
-            cfg = get_config(db)
-            cfg["trial_bots"] = min(20, max(0, cfg["trial_bots"] + (1 if data.endswith("plus") else -1)))
             save_db(db)
             await send(trial_text(), trial_markup())
 
@@ -1936,32 +2084,33 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data == "adm_set":
             await send(settings_text(), settings_markup())
 
-        elif data in ("adm_dep_minus", "adm_dep_plus", "adm_wd_minus", "adm_wd_plus", "adm_wd_toggle", "adm_chan_off"):
+        elif data in ("adm_wd_toggle", "adm_chan_off"):
             db = load_db()
             cfg = get_config(db)
-            step, floor = 50, 10
             if data == "adm_wd_toggle":
                 cfg["withdraw_enabled"] = not cfg["withdraw_enabled"]
-            elif data == "adm_chan_off":
-                cfg["required_channel"] = None
             else:
-                key = "deposit_min" if "dep" in data else "withdraw_min"
-                delta = step if data.endswith("plus") else -step
-                cfg[key] = max(floor, cfg[key] + delta)
+                cfg["required_channel"] = None
             save_db(db)
             await send(settings_text(), settings_markup())
 
-        elif data in ("adm_refb_minus", "adm_refb_plus", "adm_refp_minus", "adm_refp_plus"):
-            db = load_db()
-            cfg = get_config(db)
-            if data.startswith("adm_refb"):
-                key, step, lo, hi = "ref_bonus", 10, 0, 100000
-            else:
-                key, step, lo, hi = "ref_percent", 1, 0, 100
-            delta = step if data.endswith("plus") else -step
-            cfg[key] = min(hi, max(lo, cfg[key] + delta))
-            save_db(db)
-            await send(settings_text(), settings_markup())
+        elif data == "adm_icons":
+            context.user_data["state"] = None
+            await send("🎨 কোন বাটনে প্রিমিয়াম ইমোজি বসাবে?", icons_markup())
+
+        elif data.startswith("adm_icon_"):
+            name = ICON_BUTTONS[int(data[len("adm_icon_"):])]
+            context.user_data["state"] = "icon_set"
+            context.user_data["icon_name"] = name
+            await send(f"'{name}' এর ইমোজি আইডি পাঠাও।\nমুছতে 0 লেখো।", back_markup())
+
+        elif data.startswith("adm_num_"):
+            key = data[len("adm_num_"):]
+            if key in NUMBER_SETTINGS:
+                label, low, _ = NUMBER_SETTINGS[key]
+                context.user_data["state"] = "num_set"
+                context.user_data["num_key"] = key
+                await send(f"✏️ {label} কত হবে, সংখ্যাটি লিখে পাঠাও। (সর্বনিম্ন {low})", back_markup())
 
         elif data == "adm_sup_set":
             context.user_data["state"] = "support_set"
@@ -2123,6 +2272,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await say(update, join_text(ch), reply_markup=join_markup(ch))
         return
 
+    # প্রিমিয়াম আইকন বসানো বাটনের লেখাকে আসল লেখায় ফেরানো
+    text = next((full for full in (*MENU_ACTIONS, CANCEL_TEXT) if text == plain(full)), text)
+
+    if text == CANCEL_TEXT:
+        dep_msg = context.user_data.get("dep_msg")
+        context.user_data.clear()
+        await safe_delete(context, chat_id_of(update), dep_msg)
+        await say(update, "✅ বাতিল করা হয়েছে।")
+        return
+
     # নিচের মেনুর বাটনে চাপ
     if text in MENU_ACTIONS:
         context.user_data["state"] = None
@@ -2280,6 +2439,31 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
+    if state == "icon_set":
+        if uid_of(update) != get_admin_id():
+            context.user_data["state"] = None
+            return
+        await save_icon(update, context, text)
+        return
+
+    # অ্যাডমিন: লিখে দেওয়া সংখ্যা সেভ
+    if state == "num_set":
+        if uid_of(update) != get_admin_id():
+            context.user_data["state"] = None
+            return
+        key = context.user_data.get("num_key")
+        label, low, high = NUMBER_SETTINGS[key]
+        if not text.isdecimal() or not low <= int(text) <= high:
+            await say(update, f"❌ {low} থেকে {high} এর মধ্যে শুধু সংখ্যা লেখো।")
+            return
+        db = load_db()
+        get_config(db)[key] = int(text)
+        save_db(db)
+        context.user_data["state"] = None
+        screen_text, markup = (trial_text(), trial_markup()) if key.startswith("trial") else (settings_text(), settings_markup())
+        await say(update, f"✅ {label}: {int(text)} সেভ হয়েছে।\n\n{screen_text}", reply_markup=markup)
+        return
+
     # অ্যাডমিন: পেমেন্ট নাম্বার সেট
     if state == "pay_number":
         if uid_of(update) != get_admin_id():
@@ -2308,27 +2492,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not text.isdecimal() or int(text) < cfg["deposit_min"]:
             await say(update, f"❌ সর্বনিম্ন ডিপোজিট {cfg['deposit_min']} টাকা। সঠিক সংখ্যা লেখো।")
             return
-        dep.update(amount=int(text), number=number)
-        context.user_data["state"] = None
-        name = PAY_METHODS[dep["method"]]
         chat_id = chat_id_of(update)
-        await safe_delete(context, chat_id, context.user_data.pop("dep_msg", None))
         await safe_delete(context, chat_id, message_of(update).message_id)
-        sent = await context.bot.send_message(
-            chat_id,
-            f"💎 <b>{name} পেমেন্ট</b> 💎\n{LINE}\n"
-            f"💰 পরিমাণ: <b>{dep['amount']} টাকা</b>\n"
-            f"📱 নাম্বার: <code>{number}</code>\n{LINE}\n"
-            f"এই নাম্বারে <b>{dep['amount']} টাকা Send Money</b> করে নিচে সাবমিট করুন।\n\n"
-            "👇 নাম্বারে চাপ দিলেই কপি হয়ে যাবে",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"📋 {number}", copy_text=CopyTextButton(number), api_kwargs={"style": "primary"})],
-                [btn("✅ সাবমিট করুন", "dp_paid", "success")],
-                [btn("❌ বাতিল", "back", "danger")],
-            ]),
-        )
-        screen[chat_id] = sent.message_id
+        await show_payment(context, chat_id, int(text), number)
         return
 
     if state == "dep_shot":
@@ -2413,6 +2579,10 @@ def migrate_legacy() -> None:
 
 async def post_init(app: Application):
     migrate_legacy()
+    try:
+        await app.bot.set_my_commands([("start", "মূল মেনু")])
+    except Exception as e:
+        print("মেনু কমান্ড সেট হয়নি:", e)
     # বট আবার চালু হলে যাদের বট চালু ছিল, মেয়াদ আছে ও ব্লক নেই, সেগুলো নিজে থেকে চালু হবে
     db = load_db()
     for uid_str, user in db["users"].items():
@@ -2439,8 +2609,32 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
         pass
 
 
+# ================= Render Web Service-এর জন্য পোর্ট =================
+class PingHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def start_web_server() -> None:
+    """PORT সেট থাকলে ছোট ওয়েব সার্ভার চালায়, নইলে কিছু করে না।"""
+    port = os.environ.get("PORT")
+    if port:
+        server = ThreadingHTTPServer(("0.0.0.0", int(port)), PingHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
 # ================= মেইন =================
 def main():
+    start_web_server()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
     # শুধু ইনবক্সের নতুন মেসেজ: এডিট করা মেসেজ ও চ্যানেল পোস্ট বাদ
@@ -2452,6 +2646,8 @@ def main():
     app.add_handler(MessageHandler(new_private & filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(new_private & filters.Document.ALL, document_handler))
     app.add_handler(MessageHandler(new_private & filters.TEXT & ~filters.COMMAND, text_handler))
+
+    app.add_handler(TypeHandler(Update, sync_keyboard), group=1)
 
     print("বট চালু হয়েছে...")
     app.add_error_handler(error_handler)
