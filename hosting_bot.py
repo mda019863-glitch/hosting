@@ -37,7 +37,7 @@ from telegram.ext import (
 
 # ================= কনফিগারেশন =================
 # টোকেন ও অ্যাডমিন আইডি কোডে লেখা হবে না, এনভায়রনমেন্ট ভেরিয়েবল থেকে আসবে।
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9091365782:AAF1yxT_7XOUZbmNVcRkBqck3e9pvFZQvuI")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 if not BOT_TOKEN:
     raise SystemExit('❌ BOT_TOKEN সেট করা নেই। আগে: export BOT_TOKEN="তোমার_টোকেন"')
 
